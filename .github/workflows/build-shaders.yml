@@ -3,216 +3,109 @@ name: GXP to SPIR-V Converter
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   convert:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
 
     steps:
-      - name: Checkout Vita3K
-        uses: actions/checkout@v4
-        with:
-          repository: Vita3K/Vita3K
-          ref: master
-          submodules: recursive
-          path: Vita3K
-
-      - name: Checkout Input Files
+      - name: Checkout Converter Files
         uses: actions/checkout@v4
         with:
           path: converter
 
+      # Cek input dulu supaya tidak membuang waktu build kalau tidak ada .gxp
+      - name: Check Input
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          ls -lah converter/input
+          if ! ls converter/input/*.gxp >/dev/null 2>&1; then
+            echo "::error::Tidak ada file .gxp di converter/input. Taruh file .gxp di folder input/ di repo-mu."
+            exit 1
+          fi
+
+      - name: Checkout Vita3K
+        uses: actions/checkout@v4
+        with:
+          repository: Vita3K/Vita3K
+          submodules: recursive
+          path: Vita3K
+
+      # Qt6 dari apt Ubuntu 24.04 versi 6.4.x; dokumen build Vita3K menyarankan Qt 6.11 resmi + Qt6_ROOT
+      - name: Install Qt 6.11
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.11.*"
+          host: linux
+          target: desktop
+          arch: linux_gcc_64
+          cache: true
+
       - name: Install Dependencies
         run: |
-          sudo apt-get update
+          sudo apt update
+          sudo apt install -y \
+            cmake ninja-build clang lld \
+            libsdl2-dev pkg-config \
+            libgtk-3-dev xdg-desktop-portal openssl libssl-dev \
+            libx11-dev libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
+            xvfb
 
-          sudo apt-get install -y \
-            cmake \
-            ninja-build \
-            clang \
-            lld \
-            libsdl2-dev \
-            pkg-config \
-            libgtk-3-dev \
-            openssl \
-            libssl-dev \
-            xdg-desktop-portal \
-            python3 \
-            python3-pip \
-            git \
-            libxkbcommon-x11-0 \
-            libxcb-cursor0
-
-      - name: Install Qt 6.11
-        run: |
-          python3 -m pip install \
-            --user \
-            --break-system-packages \
-            aqtinstall
-
-          python3 -m aqt list-qt linux desktop --arch 6.11.0
-
-          python3 -m aqt install-qt \
-            linux desktop 6.11.0 gcc_64 \
-            -O "$HOME/Qt"
-
-          echo "$HOME/Qt/6.11.0/gcc_64/bin" >> "$GITHUB_PATH"
-
-          echo "Qt6_ROOT=$HOME/Qt/6.11.0/gcc_64" >> "$GITHUB_ENV"
-
-          echo "CMAKE_PREFIX_PATH=$HOME/Qt/6.11.0/gcc_64" >> "$GITHUB_ENV"
-
-      - name: Verify Qt
-        run: |
-          ls "$HOME/Qt/6.11.0/gcc_64/lib/cmake/Qt6"
-
-      - name: Configure Vita3K
+      - name: Configure
         working-directory: Vita3K
         run: |
+          echo "QT_ROOT_DIR=${QT_ROOT_DIR:-}"
           cmake --preset linux-ninja-clang \
-            -DQt6_ROOT="$HOME/Qt/6.11.0/gcc_64" \
-            -DCMAKE_PREFIX_PATH="$HOME/Qt/6.11.0/gcc_64"
+            -DQt6_ROOT="${QT_ROOT_DIR}" \
+            -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}"
 
+      # Preset ini Ninja Multi-Config, jadi --config wajib (kalau tidak, yang terbangun Debug)
       - name: Build Vita3K
         working-directory: Vita3K
         run: |
           cmake --build build/linux-ninja-clang \
-            --config Release \
-            --target vita3k \
-            --parallel 2
+            --config Release --target vita3k -j2
 
-      - name: Prepare Directories
+      - name: Find Vita3K binary and dump --help
         run: |
-          mkdir -p output
-          mkdir -p collected
-          mkdir -p logs
-
-          if ! compgen -G "converter/input/*.gxp" > /dev/null; then
-            echo "ERROR: No GXP files found!"
-            exit 1
-          fi
-
-      - name: Locate Vita3K
-        run: |
-          BIN=$(find Vita3K/build/linux-ninja-clang \
-            -type f \
-            -name vita3k \
-            -perm -111 | head -n 1)
-
+          set -euo pipefail
+          BIN=$(find Vita3K/build -type f -iname vita3k -perm -u+x | head -n 1)
           if [ -z "$BIN" ]; then
-            echo "Vita3K executable not found!"
+            echo "::error::Binary Vita3K tidak ditemukan. Daftar file executable di build/:"
+            find Vita3K/build -maxdepth 5 -type f -perm -u+x | head -30
             exit 1
           fi
-
-          echo "VITA3K_BIN=$GITHUB_WORKSPACE/$BIN" >> "$GITHUB_ENV"
-
-          echo "Found: $BIN"
+          echo "BIN=$PWD/$BIN" >> "$GITHUB_ENV"
+          echo "Binary: $BIN"
+          # Simpan daftar opsi supaya jelas apakah --recompile-shader memang ada
+          xvfb-run -a "$PWD/$BIN" --help 2>&1 | tee output/help.txt || true
 
       - name: Recompile GXP
         run: |
-          shopt -s nullglob
-
+          set -uo pipefail
+          touch /tmp/marker
           for FILE in converter/input/*.gxp; do
-            NAME=$(basename "$FILE" .gxp)
-
-            echo "Processing: $NAME"
-
-            set +e
-
-            "$VITA3K_BIN" \
-              --recompile-shader "$GITHUB_WORKSPACE/$FILE" \
-              --backend-renderer Vulkan \
-              > "logs/$NAME.log" 2>&1
-
-            RESULT=$?
-
-            set -e
-
-            echo "Recompiler exit code: $RESULT"
-
-            cat "logs/$NAME.log"
+            [ -f "$FILE" ] || continue
+            echo "Processing $FILE"
+            xvfb-run -a "$BIN" --recompile-shader "$FILE" \
+              2>&1 | tee "output/$(basename "$FILE").log" || true
           done
 
-      - name: Collect SPIR-V
-        if: always()
+      # Vita3K bisa menulis hasil ke folder pref atau folder kerja; kumpulkan file baru yang mirip shader
+      - name: Collect generated files
         run: |
-          find "$GITHUB_WORKSPACE" \
-            -path "$GITHUB_WORKSPACE/collected" -prune -o \
-            -path "$GITHUB_WORKSPACE/.git" -prune -o \
-            -path "$GITHUB_WORKSPACE/Vita3K/.git" -prune -o \
-            -type f \
-            \( -name "*.spv" -o -name "*.spirv" \) \
-            -print0 |
-          while IFS= read -r -d '' FILE; do
-            NAME=$(basename "$FILE")
-            DEST="collected/$NAME"
-
-            if [ "$FILE" -ef "$DEST" ] 2>/dev/null; then
-              continue
-            fi
-
-            if [ -e "$DEST" ]; then
-              NAME="$(basename "$(dirname "$FILE")")_$NAME"
-              DEST="collected/$NAME"
-            fi
-
-            cp "$FILE" "$DEST"
-
-            echo "Collected: $DEST"
-          done
-
-      - name: Validate SPIR-V
-        if: always()
-        run: |
-          python3 - <<'PY'
-          import glob
-          import struct
-          import sys
-
-          files = glob.glob("collected/*.spv")
-          files += glob.glob("collected/*.spirv")
-
-          if not files:
-              print("No SPIR-V files found.")
-              sys.exit(0)
-
-          valid = 0
-
-          for file in files:
-              with open(file, "rb") as f:
-                  data = f.read()
-
-              if len(data) < 20 or len(data) % 4 != 0:
-                  print("INVALID:", file)
-                  continue
-
-              magic = struct.unpack("<I", data[:4])[0]
-
-              if magic == 0x07230203:
-                  print("VALID SPIR-V:", file)
-                  valid += 1
-              else:
-                  print("INVALID MAGIC:", file, hex(magic))
-
-          print(f"Valid files: {valid}/{len(files)}")
-          PY
-
-      - name: Show Results
-        if: always()
-        run: |
-          echo "===== OUTPUT ====="
-          find collected logs -type f -printf '%p (%s bytes)\n'
+          mkdir -p output/extra
+          find "$HOME/.local/share" . -type f -newer /tmp/marker \
+            \( -name '*.spv' -o -name '*.spirv' -o -name '*.glsl' -o -name '*.vert' -o -name '*.frag' \) \
+            -not -path './Vita3K/*' -not -path './output/*' -not -path './converter/*' 2>/dev/null \
+            | while IFS= read -r f; do cp -v "$f" output/extra/ || true; done
+          ls -lah output output/extra
 
       - name: Upload Results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GXP-to-SPIRV-Results
-          path: |
-            collected/
-            logs/
+          name: shader-conversion-results
+          path: output/
           if-no-files-found: warn
-          retention-days: 7

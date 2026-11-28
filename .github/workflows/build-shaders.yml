@@ -12,7 +12,6 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      # 1. Download Vita3K source
       - name: Checkout Vita3K
         uses: actions/checkout@v4
         with:
@@ -21,13 +20,11 @@ jobs:
           submodules: recursive
           path: Vita3K
 
-      # 2. Download converter repository
       - name: Checkout Input Files
         uses: actions/checkout@v4
         with:
           path: converter
 
-      # 3. Install Linux dependencies
       - name: Install Dependencies
         run: |
           sudo apt-get update
@@ -45,9 +42,10 @@ jobs:
             xdg-desktop-portal \
             python3 \
             python3-pip \
-            git
+            git \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0
 
-      # 4. Install Qt 6.11
       - name: Install Qt 6.11
         run: |
           python3 -m pip install \
@@ -55,25 +53,29 @@ jobs:
             --break-system-packages \
             aqtinstall
 
+          python3 -m aqt list-qt linux desktop --arch 6.11.0
+
           python3 -m aqt install-qt \
             linux desktop 6.11.0 gcc_64 \
-            -O "$HOME/Qt" \
-            -m qtmultimedia qtsvg qttools
+            -O "$HOME/Qt"
 
           echo "$HOME/Qt/6.11.0/gcc_64/bin" >> "$GITHUB_PATH"
 
           echo "Qt6_ROOT=$HOME/Qt/6.11.0/gcc_64" >> "$GITHUB_ENV"
 
-          echo "Qt installed successfully"
+          echo "CMAKE_PREFIX_PATH=$HOME/Qt/6.11.0/gcc_64" >> "$GITHUB_ENV"
 
-      # 5. Configure Vita3K
+      - name: Verify Qt
+        run: |
+          ls "$HOME/Qt/6.11.0/gcc_64/lib/cmake/Qt6"
+
       - name: Configure Vita3K
         working-directory: Vita3K
         run: |
           cmake --preset linux-ninja-clang \
-            -DQt6_ROOT="$HOME/Qt/6.11.0/gcc_64"
+            -DQt6_ROOT="$HOME/Qt/6.11.0/gcc_64" \
+            -DCMAKE_PREFIX_PATH="$HOME/Qt/6.11.0/gcc_64"
 
-      # 6. Build Vita3K
       - name: Build Vita3K
         working-directory: Vita3K
         run: |
@@ -82,10 +84,10 @@ jobs:
             --target vita3k \
             --parallel 2
 
-      # 7. Prepare directories
-      - name: Prepare Converter
+      - name: Prepare Directories
         run: |
           mkdir -p output
+          mkdir -p collected
           mkdir -p logs
 
           if ! compgen -G "converter/input/*.gxp" > /dev/null; then
@@ -93,7 +95,6 @@ jobs:
             exit 1
           fi
 
-      # 8. Locate executable
       - name: Locate Vita3K
         run: |
           BIN=$(find Vita3K/build/linux-ninja-clang \
@@ -110,98 +111,108 @@ jobs:
 
           echo "Found: $BIN"
 
-      # 9. Recompile GXP shaders
-      - name: Recompile GXP to SPIR-V
-        continue-on-error: true
+      - name: Recompile GXP
         run: |
           shopt -s nullglob
 
           for FILE in converter/input/*.gxp; do
-
             NAME=$(basename "$FILE" .gxp)
 
-            echo "================================"
             echo "Processing: $NAME"
-            echo "================================"
+
+            set +e
 
             "$VITA3K_BIN" \
               --recompile-shader "$GITHUB_WORKSPACE/$FILE" \
               --backend-renderer Vulkan \
-              2>&1 | tee "logs/$NAME.log" || true
+              > "logs/$NAME.log" 2>&1
 
+            RESULT=$?
+
+            set -e
+
+            echo "Recompiler exit code: $RESULT"
+
+            cat "logs/$NAME.log"
           done
 
-      # 10. Collect SPIR-V files
       - name: Collect SPIR-V
         if: always()
         run: |
-          mkdir -p output
+          find "$GITHUB_WORKSPACE" \
+            -path "$GITHUB_WORKSPACE/collected" -prune -o \
+            -path "$GITHUB_WORKSPACE/.git" -prune -o \
+            -path "$GITHUB_WORKSPACE/Vita3K/.git" -prune -o \
+            -type f \
+            \( -name "*.spv" -o -name "*.spirv" \) \
+            -print0 |
+          while IFS= read -r -d '' FILE; do
+            NAME=$(basename "$FILE")
+            DEST="collected/$NAME"
 
-          for DIR in \
-            "$GITHUB_WORKSPACE" \
-            "$HOME/.config/Vita3K" \
-            "$HOME/.local/share/Vita3K"
-          do
-
-            if [ -d "$DIR" ]; then
-
-              find "$DIR" \
-                -type f \
-                \( -name "*.spv" -o -name "*.spirv" \) \
-                -print0
-
+            if [ "$FILE" -ef "$DEST" ] 2>/dev/null; then
+              continue
             fi
 
-          done | while IFS= read -r -d '' FILE; do
+            if [ -e "$DEST" ]; then
+              NAME="$(basename "$(dirname "$FILE")")_$NAME"
+              DEST="collected/$NAME"
+            fi
 
-            NAME=$(basename "$FILE")
+            cp "$FILE" "$DEST"
 
-            cp "$FILE" "output/$NAME"
-
-            echo "Collected: $NAME"
-
+            echo "Collected: $DEST"
           done
 
-      # 11. Validate SPIR-V magic number
       - name: Validate SPIR-V
         if: always()
         run: |
           python3 - <<'PY'
-          import os
-          import struct
           import glob
+          import struct
+          import sys
 
-          files = glob.glob("output/*.spv")
-          files += glob.glob("output/*.spirv")
+          files = glob.glob("collected/*.spv")
+          files += glob.glob("collected/*.spirv")
 
           if not files:
-              print("WARNING: No SPIR-V files found.")
-              exit(0)
+              print("No SPIR-V files found.")
+              sys.exit(0)
+
+          valid = 0
 
           for file in files:
               with open(file, "rb") as f:
-                  header = f.read(4)
+                  data = f.read()
 
-              if len(header) < 4:
+              if len(data) < 20 or len(data) % 4 != 0:
                   print("INVALID:", file)
                   continue
 
-              magic = struct.unpack("<I", header)[0]
+              magic = struct.unpack("<I", data[:4])[0]
 
               if magic == 0x07230203:
                   print("VALID SPIR-V:", file)
+                  valid += 1
               else:
-                  print("INVALID SPIR-V:", file)
+                  print("INVALID MAGIC:", file, hex(magic))
+
+          print(f"Valid files: {valid}/{len(files)}")
           PY
 
-      # 12. Upload artifacts
+      - name: Show Results
+        if: always()
+        run: |
+          echo "===== OUTPUT ====="
+          find collected logs -type f -printf '%p (%s bytes)\n'
+
       - name: Upload Results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: GXP-to-SPIRV-Results
           path: |
-            output/
+            collected/
             logs/
           if-no-files-found: warn
           retention-days: 7

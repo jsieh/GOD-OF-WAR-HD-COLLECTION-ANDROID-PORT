@@ -24,9 +24,13 @@ on:
         required: false
         default: "vitarecomp.zip"
       tool_repo:
-        description: "Opsional: repo GitHub berisi alat (owner/nama), dipakai kalau repo-mu belum punya alatnya"
+        description: "Repo GitHub berisi folder tools/ (owner/nama). Kosongkan kalau alat sudah ada di repo-mu"
         required: false
-        default: ""
+        default: "luisxl15/GOD-OF-WAR-HD-COLLECTION"
+      runtime_repo:
+        description: "Repo GitHub berisi paket vitarecomp (owner/nama). Kosongkan kalau vitarecomp sudah ada di repo-mu"
+        required: false
+        default: "luisxl15/vitaRT"
       tool_ref:
         description: "Opsional: branch/tag repo alat (kosong = branch default)"
         required: false
@@ -44,6 +48,7 @@ jobs:
       EXTRA_ARGS: ${{ inputs.extra_args }}
       TOOL: ${{ inputs.tool_script }}
       TOOL_REPO: ${{ inputs.tool_repo }}
+      RUNTIME_REPO: ${{ inputs.runtime_repo }}
       TOOLS_ZIP: ${{ inputs.tools_zip }}
       VITARECOMP_ZIP: ${{ inputs.vitarecomp_zip }}
 
@@ -60,6 +65,14 @@ jobs:
           repository: ${{ inputs.tool_repo }}
           ref: ${{ inputs.tool_ref }}
           path: toolrepo
+
+      - name: Checkout VitaRT untuk vitarecomp (boleh gagal)
+        if: ${{ inputs.runtime_repo != '' }}
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.runtime_repo }}
+          path: vitart_repo
 
       - name: Buka tools.zip dan vitarecomp.zip (opsional)
         run: |
@@ -96,6 +109,10 @@ jobs:
         run: |
           set -euo pipefail
           tool="$TOOL"
+          # Utamakan alat dari repo alat supaya versinya cocok dengan modul pendampingnya
+          if [ -n "$TOOL_REPO" ] && [ -f "toolrepo/$TOOL" ]; then
+            tool="toolrepo/$TOOL"
+          fi
           if [ ! -f "$tool" ]; then
             mapfile -t found < <(find . -name usse_build_cache.py -not -path './work/*' | sort)
             if [ "${#found[@]}" -eq 1 ]; then
@@ -199,7 +216,10 @@ jobs:
             sed -n 1,40p "$TOOL_PATH"
             echo "--- file usse_* dan folder vitarecomp yang ada di repo ---"
             find . \( -name 'usse_*' -o -name vitarecomp \) -not -path './.git/*' -not -path './work/*' | head -30
-            echo "::error::Modul yang dibutuhkan alat tidak ada di repo. Salin seluruh folder tools/ dan vitarecomp/ dari sumber alat (bukan satu file saja), lalu jalankan lagi."
+            if [ -n "$RUNTIME_REPO" ] && [ ! -d vitart_repo ]; then
+              echo "Clone $RUNTIME_REPO gagal (Not Found). Repo itu kemungkinan private atau tidak publik, jadi vitarecomp tidak bisa diambil dari sana."
+            fi
+            echo "::error::Paket vitarecomp tidak ditemukan. Taruh vitarecomp.zip di root repo-mu, atau isi runtime_repo dengan repo yang bisa diakses dan memilikinya."
             exit 1
           fi
 

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       miss_path:
-        description: "Folder miss di repo, atau file .zip berisi folder miss (contoh: shader/miss atau miss.zip)"
+        description: "Satu file .gxp, folder miss, atau .zip berisi folder miss (contoh: 5b2f96842617a5d6.gxp, shader/miss, miss.zip)"
         required: true
         default: "shader/miss"
       extra_args:
@@ -130,6 +130,7 @@ jobs:
           mkdir -p work/miss work/spv
           case "$MISS_PATH" in
             *.zip|*.ZIP) unzip -q -o "$MISS_PATH" -d work/miss ;;
+            *.gxp|*.GXP) cp "$MISS_PATH" work/miss/ ;;
             *) cp -a "$MISS_PATH"/. work/miss/ ;;
           esac
           # Kalau isi zip hanya satu folder pembungkus, naikkan satu level
@@ -209,13 +210,19 @@ jobs:
         run: |
           set -euo pipefail
           in_count=$(find work/miss -type f | wc -l)
-          out_count=$(find work/spv -type f -name '*.spv' | wc -l)
+          out_count=$(find work/spv -type f -name '*.spv' ! -name '*.pbr.spv' | wc -l)
+          pbr_count=$(find work/spv -type f -name '*.pbr.spv' | wc -l)
           {
             echo "### Hasil terjemahan shader"
             echo ""
             echo "- Input (miss): $in_count file"
             echo "- Output .spv: $out_count file"
+            echo "- Varian PBR (.pbr.spv): $pbr_count file"
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$out_count" -gt 0 ] && [ "$pbr_count" -eq 0 ]; then
+            echo "- Tidak ada .pbr.spv: varian PBR hanya dibuat untuk fragment dengan tekstur difusa, jadi program ini tidak memenuhi syarat." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Tidak ada .pbr.spv yang dihasilkan (program tidak punya tekstur difusa)."
+          fi
 
           # Bandingkan berdasarkan nama dasar (sebelum titik pertama)
           (cd work/miss && find . -type f -printf '%f\n' | sed 's/\..*$//' | sort -u) > work/in.txt

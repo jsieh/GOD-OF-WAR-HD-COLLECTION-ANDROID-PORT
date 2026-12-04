@@ -1,111 +1,181 @@
-name: GXP to SPIR-V Converter
+name: Build libvitart.so from ZIP (arm64)
 
+# Extrai o projeto de um .zip e compila o runtime (libvitart.so) com suporte a .slangp.
+# O zip pode vir de (1) um link direto em "zip_url" ou (2) um .zip na raiz do repositório (o primeiro encontrado).
 on:
   workflow_dispatch:
+    inputs:
+      zip_url:
+        description: 'Link direto do .zip do projeto (vazio = usa o primeiro .zip na raiz do repositório)'
+        required: false
+        default: ''
+      apk_url:
+        description: 'URL do APK (opcional): troca o libvitart.so dentro dele e assina de novo'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-from-zip-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  convert:
+  build:
+    name: Extract ZIP and build runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 120
+    env:
+      NDK_ZIP: android-ndk-r29-linux.zip
+      OPT: -O2
 
     steps:
-      - name: Checkout Converter Files
-        uses: actions/checkout@v4
-        with:
-          path: converter
+      - uses: actions/checkout@v4
 
-      # Cek input dulu supaya tidak membuang waktu build kalau tidak ada .gxp
-      - name: Check Input
+      - name: Get project ZIP
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p output
-          ls -lah converter/input
-          if ! ls converter/input/*.gxp >/dev/null 2>&1; then
-            echo "::error::Tidak ada file .gxp di converter/input. Taruh file .gxp di folder input/ di repo-mu."
+          if [ -n "${{ inputs.zip_url }}" ]; then
+            curl -fL --retry 3 -o /tmp/project.zip "${{ inputs.zip_url }}"
+          else
+            Z="$(ls -1 ./*.zip 2>/dev/null | head -n 1 || true)"
+            if [ -z "$Z" ]; then
+              echo "::error::Nenhum .zip na raiz do repositório e zip_url vazio. Envie o zip para a raiz do repo ou informe zip_url."
+              exit 1
+            fi
+            echo "Usando $Z"
+            cp "$Z" /tmp/project.zip
+          fi
+          rm -rf /tmp/extract proj && mkdir -p /tmp/extract proj
+          unzip -q /tmp/project.zip -d /tmp/extract
+          S="$(find /tmp/extract -path '*/scripts/build-android-runtime.sh' -print -quit)"
+          if [ -z "$S" ]; then
+            echo "::error::scripts/build-android-runtime.sh não foi encontrado dentro do zip."
             exit 1
           fi
+          ROOT="$(dirname "$(dirname "$S")")"
+          cp -a "$ROOT"/. proj/
+          echo "Projeto extraído de: ${ROOT#/tmp/extract/}"
+          test -f proj/runtime/vitart/slangp.cpp || echo "::warning::O zip não tem runtime/vitart/slangp.cpp (versão sem suporte a .slangp?)"
 
-      - name: Checkout Vita3K
-        uses: actions/checkout@v4
+      - name: Cache Android NDK r29
+        id: ndk-cache
+        uses: actions/cache@v4
         with:
-          repository: Vita3K/Vita3K
-          submodules: recursive
-          path: Vita3K
+          path: ~/ndk
+          key: android-ndk-r29-linux-v1
 
-      # Qt6 dari apt Ubuntu 24.04 versi 6.4.x; dokumen build Vita3K menyarankan Qt 6.11 resmi + Qt6_ROOT
-      - name: Install Qt 6.11
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: "6.11.*"
-          host: linux
-          target: desktop
-          arch: linux_gcc_64
-          cache: true
-
-      - name: Install Dependencies
-        run: |
-          sudo apt update
-          sudo apt install -y \
-            cmake ninja-build clang lld \
-            libsdl2-dev pkg-config \
-            libgtk-3-dev xdg-desktop-portal openssl libssl-dev \
-            libx11-dev libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
-            xvfb
-
-      - name: Configure
-        working-directory: Vita3K
-        run: |
-          echo "QT_ROOT_DIR=${QT_ROOT_DIR:-}"
-          cmake --preset linux-ninja-clang \
-            -DQt6_ROOT="${QT_ROOT_DIR}" \
-            -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}"
-
-      # Preset ini Ninja Multi-Config, jadi --config wajib (kalau tidak, yang terbangun Debug)
-      - name: Build Vita3K
-        working-directory: Vita3K
-        run: |
-          cmake --build build/linux-ninja-clang \
-            --config Release --target vita3k -j2
-
-      - name: Find Vita3K binary and dump --help
+      - name: Download Android NDK r29
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        shell: bash
         run: |
           set -euo pipefail
-          BIN=$(find Vita3K/build -type f -iname vita3k -perm -u+x | head -n 1)
-          if [ -z "$BIN" ]; then
-            echo "::error::Binary Vita3K tidak ditemukan. Daftar file executable di build/:"
-            find Vita3K/build -maxdepth 5 -type f -perm -u+x | head -30
-            exit 1
-          fi
-          echo "BIN=$PWD/$BIN" >> "$GITHUB_ENV"
-          echo "Binary: $BIN"
-          # Simpan daftar opsi supaya jelas apakah --recompile-shader memang ada
-          xvfb-run -a "$PWD/$BIN" --help 2>&1 | tee output/help.txt || true
+          mkdir -p "$HOME/ndk"
+          curl -fL --retry 3 -o "/tmp/$NDK_ZIP" "https://dl.google.com/android/repository/$NDK_ZIP"
+          unzip -q "/tmp/$NDK_ZIP" -d "$HOME/ndk"
+          test -d "$HOME/ndk/android-ndk-r29"
 
-      - name: Recompile GXP
+      - name: Configure NDK environment
+        shell: bash
         run: |
-          set -uo pipefail
-          touch /tmp/marker
-          for FILE in converter/input/*.gxp; do
-            [ -f "$FILE" ] || continue
-            echo "Processing $FILE"
-            xvfb-run -a "$BIN" --recompile-shader "$FILE" \
-              2>&1 | tee "output/$(basename "$FILE").log" || true
+          echo "ANDROID_NDK=$HOME/ndk/android-ndk-r29" >> "$GITHUB_ENV"
+          echo "$HOME/ndk/android-ndk-r29" >> "$GITHUB_PATH"
+
+      # shaderc (glslang + SPIRV-Tools) do NDK leva ~10 min; guarda para os próximos builds
+      - name: Cache shaderc build
+        uses: actions/cache@v4
+        with:
+          path: |
+            proj/build/shaderc/libs
+            proj/build/shaderc/include
+          key: shaderc-ndk-r29-${{ hashFiles('proj/scripts/build-android-runtime.sh') }}
+
+      - name: Adapt runtime build script for Linux
+        working-directory: proj
+        shell: bash
+        run: sed -i 's#ndk-build\.cmd#ndk-build#g' scripts/build-android-runtime.sh
+
+      - name: Build libvitart.so
+        working-directory: proj
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)" REFAZ=1 bash scripts/build-android-runtime.sh
+          test -s build/lib/libvitart.so
+          readelf -h build/lib/libvitart.so | grep -E 'Class:.*ELF64|Machine:.*AArch64'
+
+      - name: Check .slangp (shaderc) support is in libvitart.so
+        working-directory: proj
+        shell: bash
+        run: |
+          set -euo pipefail
+          if strings build/lib/libvitart.so | grep -q 'slangp: compilando'; then
+            echo "Suporte a .slangp: LIGADO" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::libvitart.so saiu SEM suporte a .slangp (shaderc do NDK não compilou, ou o zip é antigo). Veja o log do passo 'Build libvitart.so'."
+            echo "Suporte a .slangp: DESLIGADO" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          ls -lh build/lib/libvitart.so | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Vulkan loader shim and driver hooks
+        working-directory: proj
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-android-vkshim.sh
+          for lib in libvulkan.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+            test -s "build/lib/$lib"
+            readelf -h "build/lib/$lib" | grep -q 'Machine:.*AArch64'
           done
 
-      # Vita3K bisa menulis hasil ke folder pref atau folder kerja; kumpulkan file baru yang mirip shader
-      - name: Collect generated files
-        run: |
-          mkdir -p output/extra
-          find "$HOME/.local/share" . -type f -newer /tmp/marker \
-            \( -name '*.spv' -o -name '*.spirv' -o -name '*.glsl' -o -name '*.vert' -o -name '*.frag' \) \
-            -not -path './Vita3K/*' -not -path './output/*' -not -path './converter/*' 2>/dev/null \
-            | while IFS= read -r f; do cp -v "$f" output/extra/ || true; done
-          ls -lah output output/extra
+      - name: Publish build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gow-vulkan-android-arm64
+          if-no-files-found: error
+          path: |
+            proj/build/lib/libvitart.so
+            proj/build/lib/libvulkan.so
+            proj/build/lib/libhook_impl.so
+            proj/build/lib/libmain_hook.so
+            proj/build/lib/libfile_redirect_hook.so
+            proj/build/lib/libgsl_alloc_hook.so
+            proj/build/vkshim/nomes.txt
 
-      - name: Upload Results
+      - name: Upload shaderc build log (if any)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shader-conversion-results
-          path: output/
-          if-no-files-found: warn
+          name: shaderc-build-log
+          if-no-files-found: ignore
+          path: proj/build/shaderc/build.log
+
+      - name: Repack APK with new libvitart.so
+        if: ${{ inputs.apk_url != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o orig.apk "${{ inputs.apk_url }}"
+          rm -rf apkx && mkdir apkx && unzip -q orig.apk -d apkx
+          ls apkx/lib/arm64-v8a/
+          test -f apkx/lib/arm64-v8a/libvitart.so
+          cp proj/build/lib/libvitart.so apkx/lib/arm64-v8a/libvitart.so
+          rm -rf apkx/META-INF
+          (cd apkx && zip -qr -X ../unsigned.apk .)
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BT/zipalign" -f -P 16 4 unsigned.apk aligned.apk || "$BT/zipalign" -f -p 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore debug.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=slangp"
+          "$BT/apksigner" sign --ks debug.jks --ks-pass pass:android --key-pass pass:android \
+            --out gow-slangp.apk aligned.apk
+          "$BT/apksigner" verify gow-slangp.apk
+
+      - name: Publish repacked APK
+        if: ${{ inputs.apk_url != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gow-slangp-apk
+          if-no-files-found: error
+          path: gow-slangp.apk

@@ -1,0 +1,140 @@
+name: Build ALL (runtime + mod menu) jadi satu ZIP
+
+# Source diambil dari: (1) zip_url, (2) source yang sudah diekstrak di repo, atau (3) .zip project di root repo.
+# Hasil: artifact "gow-modmenu-all" (didownload sebagai satu .zip).
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: 'Link langsung .zip project (kosong = pakai isi repo / zip di root repo)'
+        required: false
+        default: ''
+      apk_url:
+        description: 'Link APK asli (opsional): ganti .so di dalamnya lalu sign ulang'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      OPT: -O2
+      ZIP_URL: ${{ inputs.zip_url }}
+      APK_URL: ${{ inputs.apk_url }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ambil source
+        shell: bash
+        run: |
+          set -euo pipefail
+          MARK=examples/renderhook/rh_menu.c
+          Z=""
+          if [ -n "$ZIP_URL" ]; then
+            curl -fL --retry 3 -o /tmp/project.zip "$ZIP_URL"
+            Z=/tmp/project.zip
+          elif [ ! -f "$MARK" ]; then
+            for f in ./*.zip; do
+              if [ -f "$f" ] && unzip -Z1 "$f" "*$MARK" >/dev/null 2>&1; then Z="$f"; break; fi
+            done
+            [ -n "$Z" ] || { echo "::error::Tidak ketemu source mod menu. Upload gow-renderhook-modmenu.zip ke root repo."; exit 1; }
+          fi
+          rm -rf /tmp/extract proj && mkdir -p /tmp/extract proj
+          if [ -n "$Z" ]; then
+            echo "Pakai $Z"
+            unzip -q "$Z" -d /tmp/extract
+            M="$(find /tmp/extract -path "*/$MARK" -print -quit)"
+            [ -n "$M" ] || { echo "::error::$MARK tidak ada di zip"; exit 1; }
+            cp -a "${M%/$MARK}"/. proj/
+          else
+            tar -c --exclude=./proj --exclude=./.git . | tar -x -C proj
+          fi
+
+      - name: Cache Android NDK r29
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/ndk
+          key: android-ndk-r29-linux-v1
+
+      - name: Download Android NDK r29
+        if: steps.ndk.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/ndk"
+          curl -fL --retry 3 -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q /tmp/ndk.zip -d "$HOME/ndk"
+
+      - name: Cache shaderc
+        uses: actions/cache@v4
+        with:
+          path: |
+            proj/build/shaderc/libs
+            proj/build/shaderc/include
+          key: shaderc-ndk-r29-${{ hashFiles('proj/scripts/build-android-runtime.sh') }}
+
+      - name: Build libvitart.so, libvulkan.so, hooks
+        working-directory: proj
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK="$HOME/ndk/android-ndk-r29"
+          sed -i 's#ndk-build\.cmd#ndk-build#g' scripts/build-android-runtime.sh
+          JOBS="$(nproc)" REFAZ=1 bash scripts/build-android-runtime.sh
+          bash scripts/build-android-vkshim.sh
+          bash scripts/build-android-pfs.sh || echo "::warning::libpfs_extrair.so gagal dibuild (dipakai installer saja, yang di APK asli tetap dipakai)"
+
+      - name: Build semua plugin renderhook
+        working-directory: proj
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK="$HOME/ndk/android-ndk-r29"
+          for src in examples/renderhook/*.c examples/renderhook/*.cpp; do
+            if [ -f "$src" ]; then bash scripts/build-renderhook.sh "$src"; fi
+          done
+
+      - name: Susun hasil
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/lib/arm64-v8a out/data/renderhook
+          cp proj/build/lib/*.so out/lib/arm64-v8a/
+          cp proj/build/renderhook/*.so out/data/renderhook/
+          printf '%s\n' \
+            '1. Install APK (kalau ada di zip ini). Kalau tidak, ganti .so di APK pakai isi lib/arm64-v8a/' \
+            '2. Copy data/renderhook/*.so ke <folder game>/data/renderhook/' \
+            '3. Tambah baris ini di <folder game>/data/vitart_options.ini :  renderhook=librh_menu.so' \
+            > out/CARA-PASANG.txt
+
+      - name: Pasang .so ke APK dan sign
+        if: ${{ inputs.apk_url != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o unsigned.apk "$APK_URL"
+          # APK diubah di tempat: file lain (resources.arsc) tetap tidak terkompres, syarat Android 11+
+          zip -q -d unsigned.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' 'META-INF/MANIFEST.MF' || true
+          (cd out && zip -q -X -0 ../unsigned.apk lib/arm64-v8a/*.so)
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BT/zipalign" -f -P 16 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore debug.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=modmenu"
+          "$BT/apksigner" sign --ks debug.jks --ks-pass pass:android --key-pass pass:android \
+            --out out/gow-modmenu.apk aligned.apk
+          "$BT/apksigner" verify out/gow-modmenu.apk
+          rm -f out/gow-modmenu.apk.idsig
+
+      - name: Upload (satu ZIP)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gow-modmenu-all
+          if-no-files-found: error
+          path: out/
+          
